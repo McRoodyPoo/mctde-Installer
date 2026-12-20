@@ -84,13 +84,50 @@ static std::string commonRoot(mz_zip_archive& zip, mz_uint count) {
     return have ? root + "/" : "";
 }
 
-ExtractStats extractZip(const std::string& zipPath, const std::string& outDir,
-                        std::string& err) {
-    ExtractStats st;
+// Why miniz could not extract an entry to disk, in words a player can act on.
+static std::string extractFailureText(mz_zip_error e, const std::string& rel) {
+    switch (e) {
+    case MZ_ZIP_FILE_OPEN_FAILED:
+    case MZ_ZIP_FILE_CREATE_FAILED:
+        return "could not write " + rel + " (is it open in another program, such as the game or its launcher?)";
+    case MZ_ZIP_FILE_WRITE_FAILED:
+    case MZ_ZIP_FILE_CLOSE_FAILED:
+    case MZ_ZIP_WRITE_CALLBACK_FAILED:
+        return "could not finish writing " + rel + " (is the disk full?)";
+    case MZ_ZIP_ALLOC_FAILED:
+        return "ran out of memory extracting " + rel;
+    case MZ_ZIP_NO_ERROR:   // miniz reports a failed CRC check without an error code
+        return rel + " is damaged inside the archive";
+    default:
+        return rel + " is damaged inside the archive (" + mz_zip_get_error_string(e) + ")";
+    }
+}
+
+bool zipLooksValid(const std::string& zipPath, std::string& err) {
     mz_zip_archive zip;
     std::memset(&zip, 0, sizeof(zip));
     if (!mz_zip_reader_init_file(&zip, zipPath.c_str(), 0)) {
-        err = "cannot open zip: " + zipPath;
+        err = std::string("the downloaded archive is damaged or incomplete (") +
+              mz_zip_get_error_string(mz_zip_get_last_error(&zip)) + ")";
+        return false;
+    }
+    mz_uint count = mz_zip_reader_get_num_files(&zip);
+    mz_zip_reader_end(&zip);
+    if (count == 0) { err = "the downloaded archive is empty"; return false; }
+    return true;
+}
+
+ExtractStats extractZip(const std::string& zipPath, const std::string& outDir,
+                        std::string& err) {
+    ExtractStats st;
+    auto fail = [&st](const std::string& why) {
+        if (st.errors++ == 0) st.firstError = why;
+    };
+    mz_zip_archive zip;
+    std::memset(&zip, 0, sizeof(zip));
+    if (!mz_zip_reader_init_file(&zip, zipPath.c_str(), 0)) {
+        err = std::string("the archive is damaged or incomplete (") +
+              mz_zip_get_error_string(mz_zip_get_last_error(&zip)) + ")";
         return st;
     }
 
@@ -99,10 +136,16 @@ ExtractStats extractZip(const std::string& zipPath, const std::string& outDir,
 
     for (mz_uint i = 0; i < count; ++i) {
         mz_zip_archive_file_stat s;
-        if (!mz_zip_reader_file_stat(&zip, i, &s)) { ++st.errors; continue; }
+        if (!mz_zip_reader_file_stat(&zip, i, &s)) {
+            fail("entry " + std::to_string(i) + " of the archive is unreadable");
+            continue;
+        }
 
         std::string rel;
-        if (!safeRelPath(s.m_filename, rel)) { ++st.errors; continue; }
+        if (!safeRelPath(s.m_filename, rel)) {
+            fail(std::string("the archive holds an unsafe path (") + s.m_filename + ")");
+            continue;
+        }
         if (!strip.empty() && rel.rfind(strip, 0) == 0) rel.erase(0, strip.size());
         if (rel.empty()) continue;  // the stripped root directory entry itself
 #ifdef _WIN32
@@ -123,14 +166,22 @@ ExtractStats extractZip(const std::string& zipPath, const std::string& outDir,
         for (char& c : base) c = char(std::tolower((unsigned char)c));
         if (base == "dsfix.ini" && fs::exists(out, ec)) { ++st.files; continue; }
 
+        // A read-only file (a copy restored from a disc or another PC) can't be
+        // opened for writing: make it writable first rather than fail on it.
+        fs::file_status fst = fs::status(out, ec);
+        if (!ec && fs::is_regular_file(fst) &&
+            (fst.permissions() & fs::perms::owner_write) == fs::perms::none)
+            fs::permissions(out, fs::perms::owner_write, fs::perm_options::add, ec);
+
         if (!mz_zip_reader_extract_to_file(&zip, i, out.string().c_str(), 0)) {
-            ++st.errors;
+            fail(extractFailureText(mz_zip_get_last_error(&zip), rel));
             continue;
         }
         ++st.files;
     }
 
     mz_zip_reader_end(&zip);
+    if (count == 0) err = "the archive is empty";
     return st;
 }
 
@@ -148,7 +199,7 @@ bool extractZipEntry(const std::string& zipPath, const std::string& baseName,
     mz_zip_archive zip;
     std::memset(&zip, 0, sizeof(zip));
     if (bytes.empty() || !mz_zip_reader_init_mem(&zip, bytes.data(), bytes.size(), 0)) {
-        err = "not a valid zip: " + zipPath;
+        err = "the downloaded archive is damaged or incomplete";
         return false;
     }
     auto lower = [](std::string s) {
@@ -169,16 +220,23 @@ bool extractZipEntry(const std::string& zipPath, const std::string& baseName,
         found = true;
         size_t size = 0;
         void* data = mz_zip_reader_extract_to_heap(&zip, i, &size, 0);   // CRC-checked
-        if (data) {
+        if (!data) {
+            err = baseName + " is damaged inside the downloaded archive";
+        } else {
             std::ofstream o(fs::u8path(outPath), std::ios::binary | std::ios::trunc);
-            o.write(static_cast<const char*>(data), (std::streamsize)size);
-            ok = o.good();
+            if (!o) {
+                err = "could not write " + outPath + " (is it running or open in another program?)";
+            } else {
+                o.write(static_cast<const char*>(data), (std::streamsize)size);
+                o.close();
+                ok = !o.fail();
+                if (!ok) err = "could not finish writing " + outPath + " (is the disk full?)";
+            }
             mz_free(data);
         }
-        if (!ok) err = "could not extract " + baseName + " from " + zipPath;
     }
     mz_zip_reader_end(&zip);
-    if (!found) err = baseName + " is not in " + zipPath;
+    if (!found) err = baseName + " is missing from the downloaded archive";
     return ok;
 }
 

@@ -137,22 +137,50 @@ static void logAppend(const std::wstring& line) {
     SendMessageW(g_log, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
+// A failure the player must not miss: an error dialog over the installer (and a
+// taskbar flash in case it is behind other windows). The log line alone was easy
+// to overlook, which made a failed install look like a finished one.
+static void showError(HWND owner, const wchar_t* headline, const std::wstring& detail) {
+    FLASHWINFO fw = {sizeof(fw), owner, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+    FlashWindowEx(&fw);
+    int pressed = 0;
+    if (FAILED(TaskDialog(owner, nullptr, L"mctde Installer", headline, detail.c_str(),
+                          TDCBF_OK_BUTTON, TD_ERROR_ICON, &pressed)))
+        MessageBoxW(owner, (std::wstring(headline) + L"\n\n" + detail).c_str(),
+                    L"mctde Installer", MB_OK | MB_ICONERROR);
+}
+
 // ---- worker threads ----
+static void postLog(const std::string& line) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_LOGLINE, 0, (LPARAM)dupw(widen(line)));
+}
+
 static DWORD WINAPI ScanThread(LPVOID) {
-    // Log what detection sees first (Wine, homes, Steam roots, libraries), so a
-    // scan that finds nothing on Linux can be diagnosed from the log.
-    for (const std::string& line : detectDiagnostics())
-        if (g_hwnd) PostMessageW(g_hwnd, WM_LOGLINE, 0, (LPARAM)dupw(widen(line)));
-    findAllDataDirs([](const GameInstall& gi) {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_FOUND, 0, (LPARAM)new GameInstall(gi));
-    });
+    // Whatever goes wrong while scanning (an unreadable drive, a folder name the
+    // system code page can't express), the scan must still end: the buttons stay
+    // disabled until WM_SCANDONE arrives, and Browse still works after it.
+    try {
+        // Log what detection sees first (Wine, homes, Steam roots, libraries), so a
+        // scan that finds nothing on Linux can be diagnosed from the log.
+        for (const std::string& line : detectDiagnostics()) postLog(line);
+        findAllDataDirs([](const GameInstall& gi) {
+            if (g_hwnd) PostMessageW(g_hwnd, WM_FOUND, 0, (LPARAM)new GameInstall(gi));
+        });
+    } catch (const std::exception& e) {
+        postLog(std::string("The scan stopped early (") + e.what() + "). Use Browse to pick the DATA folder.");
+    } catch (...) {
+        postLog("The scan stopped early. Use Browse to pick the DATA folder.");
+    }
     if (g_hwnd) PostMessageW(g_hwnd, WM_SCANDONE, 0, 0);
     return 0;
 }
 
 // Check latest.txt for a newer installer; the UI thread decides what to do next.
 static DWORD WINAPI UpdateCheckThread(LPVOID) {
-    std::string latest = fetchLatestInstallerVersion();
+    std::string latest;
+    try { latest = fetchLatestInstallerVersion(); } catch (...) {}
+    if (latest.empty())
+        postLog("Could not check for installer updates (is this PC online?). Continuing with this version.");
     if (!latest.empty() && isNewer(latest, kInstallerVersion))
         PostMessageW(g_hwnd, WM_UPDATE_AVAIL, 0, (LPARAM)dupw(widen(latest)));
     else
@@ -176,11 +204,19 @@ static DWORD WINAPI SelfUpdateThread(LPVOID) {
 
 static DWORD WINAPI InstallThread(LPVOID) {
     std::string msg;
+    InstallResult r = InstallResult::Failed;
     // Backups (DATA-Backup-Packed before unpack, DATA-Backup-Unpacked after) are
     // handled inside fullInstall at the right moments; a backup failure aborts.
-    InstallResult r = fullInstall(g_selDir, "", msg,   // "" -> embedded namelist
-        [](const std::string& stage, int pct) { postStatus(pct, widen(stage)); },
-        g_backupPacked, g_backupUnpacked);
+    // Nothing may escape this thread: WM_DONE has to be posted whatever happens,
+    // or the window would sit on "Installing..." forever.
+    try {
+        r = fullInstall(g_selDir, "", msg,   // "" -> embedded namelist
+            [](const std::string& stage, int pct) { postStatus(pct, widen(stage)); },
+            g_backupPacked, g_backupUnpacked);
+    } catch (...) {
+        msg = "The install stopped on an unexpected error.";
+    }
+    if (r == InstallResult::Failed && msg.empty()) msg = "The install failed for an unknown reason.";
     PostMessageW(g_hwnd, WM_DONE, (WPARAM)(r == InstallResult::Failed ? 0 : 1), (LPARAM)dupw(widen(msg)));
     g_installing = false;
     return 0;
@@ -188,8 +224,14 @@ static DWORD WINAPI InstallThread(LPVOID) {
 
 static DWORD WINAPI RestoreThread(LPVOID) {
     std::string msg;
-    InstallResult r = restoreFromBackup(g_restoreBackup, g_selDir, msg,
-        [](const std::string& stage, int pct) { postStatus(pct, widen(stage)); });
+    InstallResult r = InstallResult::Failed;
+    try {
+        r = restoreFromBackup(g_restoreBackup, g_selDir, msg,
+            [](const std::string& stage, int pct) { postStatus(pct, widen(stage)); });
+    } catch (...) {
+        msg = "The restore stopped on an unexpected error.";
+    }
+    if (r == InstallResult::Failed && msg.empty()) msg = "The restore failed for an unknown reason.";
     PostMessageW(g_hwnd, WM_RESTOREDONE, (WPARAM)(r == InstallResult::Failed ? 0 : 1), (LPARAM)dupw(widen(msg)));
     g_restoring = false;
     g_installing = false;
@@ -392,6 +434,8 @@ static void startInstall() {
     EnableWindow(g_list, FALSE);
     SetWindowTextW(g_btnInstall, L"Installing...");
     if (HANDLE t = CreateThread(nullptr, 0, InstallThread, nullptr, 0, nullptr)) CloseHandle(t);
+    else PostMessageW(g_hwnd, WM_DONE, 0, (LPARAM)dupw(
+        L"Windows could not start the install. Close some programs and click Install again."));
 }
 
 // Confirm a backup choice for the selected install and kick off the restore
@@ -409,6 +453,8 @@ static void startRestore() {
     EnableWindow(g_list, FALSE);
     SetWindowTextW(g_btnRestore, L"Restoring...");
     if (HANDLE t = CreateThread(nullptr, 0, RestoreThread, nullptr, 0, nullptr)) CloseHandle(t);
+    else PostMessageW(g_hwnd, WM_RESTOREDONE, 0, (LPARAM)dupw(
+        L"Windows could not start the restore. Close some programs and click Restore again."));
 }
 
 // The exe a shortcut / Play button should launch: the mctde launcher if present,
@@ -422,7 +468,13 @@ static std::wstring resolveLaunchExe() {
 
 static void launchAndExit() {
     std::wstring exe = resolveLaunchExe();
-    ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, widen(g_selDir).c_str(), SW_SHOWNORMAL);
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, widen(g_selDir).c_str(), SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32) {   // ShellExecute's way of reporting failure: stay open and say so
+        showError(g_hwnd, L"The game could not be started",
+                  L"Windows could not open " + exe + L" (error " + std::to_wstring((INT_PTR)r) +
+                  L"). The install itself is complete: start the game from that file, or from its shortcut.");
+        return;
+    }
     DestroyWindow(g_hwnd);
 }
 
@@ -828,7 +880,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_installing = false;
         wchar_t* m = (wchar_t*)lParam;
         bool ok = (wParam == 1);
-        if (m) { logAppend(m); g_lastLog = m; delete[] m; }
+        std::wstring text = m ? m : L"";
+        if (m) delete[] m;
+        if (!ok) logAppend(L"INSTALL FAILED.");
+        logAppend(text); g_lastLog = text;
         g_pct = ok ? 100 : -1;
         g_done = ok;
         EnableWindow(g_btnInstall, TRUE);
@@ -843,6 +898,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetWindowTextW(g_btnCancel, ok ? L"Close" : L"Cancel");
         InvalidateRect(hWnd, nullptr, FALSE);
         if (ok) offerShortcuts(hWnd);
+        else showError(hWnd, L"The install did not finish", text);
         return 0;
     }
     case WM_RESTOREDONE: {
@@ -850,7 +906,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_installing = false;
         wchar_t* m = (wchar_t*)lParam;
         bool ok = (wParam == 1);
-        if (m) { logAppend(m); g_lastLog = m; delete[] m; }
+        std::wstring text = m ? m : L"";
+        if (m) delete[] m;
+        if (!ok) logAppend(L"RESTORE FAILED.");
+        logAppend(text); g_lastLog = text;
         g_pct = ok ? 100 : -1;
         SetWindowTextW(g_btnRestore, L"Restore");
         EnableWindow(g_list, TRUE);
@@ -863,6 +922,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             EnableWindow(g_btnRestore, has);
         }
         InvalidateRect(hWnd, nullptr, FALSE);
+        if (!ok) showError(hWnd, L"The restore did not finish", text);
         return 0;
     }
     case WM_COMMAND:

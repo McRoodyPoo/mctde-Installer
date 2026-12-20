@@ -307,6 +307,9 @@ static void drainEvents() {
                     ? "Click Play to start Dark Souls (through Proton; Steam shows it as Spacewar)."
                     : "Click Play to open the mctde launcher.");
                 openModal(Modal::AddToSteam);
+            } else {
+                // A log line alone is easy to miss: say it in a dialog.
+                message("The install did not finish", e.text);
             }
             break;
         case Event::RestoreDone:
@@ -316,6 +319,7 @@ static void drainEvents() {
             // The restored copy's state changed: refresh its row.
             for (GameInstall& gi : g_installs)
                 if (gi.dataDir == g_selDir) { gi.state = detectGameState(gi.dataDir); gi.kind = classifyInstall(gi.dataDir, gi.state); }
+            if (!e.ok) message("The restore did not finish", e.text);
             break;
         case Event::UpdateAvail:
             g_checkingUpdate = false;

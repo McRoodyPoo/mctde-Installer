@@ -40,6 +40,27 @@ installer:
 It's idempotent: the unpack/patch step backs originals up to `mctde-backup/` and
 drops a `.mctde-unpacked` sentinel, so re-running skips work that's already done.
 
+### When something goes wrong
+
+An install either finishes or says why it didn't: the GUI shows an error dialog
+(the log alone is easy to miss) and the CLI exits with code 2. Before anything is
+changed the installer checks that the folder is writable, that the game and the
+launcher aren't running, and that the disk has room for the unpack, the chosen
+backups and the mod. During the install:
+
+- a download that fails, stalls or is cut short is retried (3 attempts) and never
+  counts as done; the mod zip must open as a zip, and mctde-Link must match its
+  published SHA-256;
+- an archive that doesn't extract completely fails the install and names the file;
+- a packed game with a missing or damaged `dvdbnd` archive, or a `DARKSOULS.exe`
+  the patcher doesn't know, is refused with the archives left in place;
+- the launcher is only swapped in once its download is known to be a program, so
+  a failed download doesn't cost a working launcher;
+- at the end `DARKSOULS.exe`, `d3d9.dll` and `mctde_launcher.exe` must really be
+  there (antivirus sometimes removes a freshly written DLL).
+
+Running Install again after fixing the cause picks up where it makes sense to.
+
 ## Unpacking & patching (the core)
 
 The unpack/patch step is three coordinated operations:

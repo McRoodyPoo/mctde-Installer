@@ -18,25 +18,118 @@
 #include <windows.h>
 #endif
 
+#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 namespace mctde {
 
 // Download endpoints. The mod payload is host-agnostic (one constant); Link and
-// launcher track the latest GitHub release.
-static const char* kModUrl =
-    "https://pub-a585848bebaf4be2a03b1c1051f1ba79.r2.dev/mctde-0.88.zip";
-static const char* kLinkUrl =
-    "https://github.com/McRoodyPoo/mctde-Link/releases/latest/download/mctde-Link.zip";
-static const char* kLauncherZipUrl =
-    "https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde-launcher-windows.zip";
-static const char* kLauncherExeUrl =   // pre-0.6.0 releases: the bare exe
-    "https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde_launcher.exe";
+// launcher track the latest GitHub release. The MCTDE_*_URL macros exist so a
+// test build can be pointed at a local server (cl /DMCTDE_MOD_URL=...) to
+// rehearse failed and damaged downloads; release builds never define them.
+#ifndef MCTDE_MOD_URL
+#define MCTDE_MOD_URL "https://pub-a585848bebaf4be2a03b1c1051f1ba79.r2.dev/mctde-0.88.zip"
+#endif
+#ifndef MCTDE_LINK_URL
+#define MCTDE_LINK_URL "https://github.com/McRoodyPoo/mctde-Link/releases/latest/download/mctde-Link.zip"
+#endif
+#ifndef MCTDE_LAUNCHER_ZIP_URL
+#define MCTDE_LAUNCHER_ZIP_URL "https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde-launcher-windows.zip"
+#endif
+#ifndef MCTDE_LAUNCHER_EXE_URL   // pre-0.6.0 releases: the bare exe
+#define MCTDE_LAUNCHER_EXE_URL "https://github.com/McRoodyPoo/mctde-Launcher/releases/latest/download/mctde_launcher.exe"
+#endif
+static const char* kModUrl = MCTDE_MOD_URL;
+static const char* kLinkUrl = MCTDE_LINK_URL;
+static const char* kLauncherZipUrl = MCTDE_LAUNCHER_ZIP_URL;
+static const char* kLauncherExeUrl = MCTDE_LAUNCHER_EXE_URL;
+
+// How many times a download is attempted before the install gives up on it.
+static const int kDownloadTries = 3;
+
+// Free space the mod, mctde-Link, the launcher and DXVK need on top of the game:
+// the mod zip (~150 MB) sits next to its extracted files (~255 MB) for a moment.
+static const uint64_t kModSpaceBytes = 450ull * 1024 * 1024;
+
+// "5.3 GB" for the free-space message.
+static std::string gigabytes(uint64_t bytes) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+    return buf;
+}
+
+#ifdef _WIN32
+// A Windows error code as the system's own sentence, plus the number.
+static std::string winErrorText(DWORD code) {
+    std::string s = std::system_category().message((int)code);
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == '.' || s.back() == ' '))
+        s.pop_back();
+    return s + " (Windows error " + std::to_string(code) + ")";
+}
+#endif
+
+// Clear the read-only flag of an existing file (a copy restored from a disc or
+// another PC often has it), so that file can be overwritten or replaced.
+static void makeWritable(const fs::path& p) {
+    std::error_code ec;
+    fs::file_status st = fs::status(p, ec);
+    if (!ec && fs::is_regular_file(st) && (st.permissions() & fs::perms::owner_write) == fs::perms::none)
+        fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, ec);
+}
+
+// Move `from` over `to`, replacing it in one step: `to` is never left missing,
+// whatever happens in between. false + err on failure.
+static bool replaceFile(const fs::path& from, const fs::path& to, std::string& err) {
+    makeWritable(to);
+#ifdef _WIN32
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    err = winErrorText(GetLastError());
+    return false;
+#else
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (!ec) return true;
+    err = ec.message();
+    return false;
+#endif
+}
+
+// True if `p` holds a Windows program (starts with "MZ" and isn't tiny). Guards
+// against an error page or a cut-short file being installed as a .exe/.dll.
+static bool looksLikeProgram(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    std::streamoff size = f.tellg();
+    char mz[2] = {0, 0};
+    f.seekg(0);
+    f.read(mz, 2);
+    return size > 1024 && mz[0] == 'M' && mz[1] == 'Z';
+}
+
+// The entry of `dir` named `name`, compared without case (the game's files keep
+// whatever case they were unpacked or extracted with on Linux). Empty if none.
+static fs::path findNoCase(const fs::path& dir, const std::string& name) {
+    std::error_code ec;
+    if (fs::exists(dir / name, ec)) return dir / name;
+    auto lower = [](std::string s) {
+        for (char& c : s) c = (char)std::tolower((unsigned char)c);
+        return s;
+    };
+    const std::string want = lower(name);
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (lower(it->path().filename().string()) == want) return it->path();
+    return {};
+}
 
 // Pick a backup folder name that doesn't collide with an existing one: returns
 // `base` if it's free, otherwise `base (2)`, `base (3)`, ... This way a backup a
@@ -59,7 +152,7 @@ static fs::path uniqueBackupPath(const fs::path& base) {
 static bool copyOneFile(const fs::path& src, const fs::path& dst, std::string& err) {
 #ifdef _WIN32
     if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) return true;
-    err = "Windows error " + std::to_string(GetLastError());
+    err = winErrorText(GetLastError());
     return false;
 #else
     // libstdc++ uses copy_file_range / sendfile here: kernel-side, fast.
@@ -135,10 +228,171 @@ static bool backupDataFolder(const fs::path& data, const fs::path& dst, std::str
     }
     if (!failMsg.empty()) {
         fs::remove_all(partial, ec);
-        message = "backup to " + dst.filename().string() + " failed: " + failMsg;
+        message = "The backup to " + dst.filename().string() + " failed: " + failMsg +
+                  ". The mod was not installed.";
         return false;
     }
     return true;
+}
+
+// ---- checks made before anything is changed ----
+
+// Total size of the regular files under `dir` (unreadable entries are skipped).
+static uint64_t treeSize(const fs::path& dir) {
+    std::error_code ec;
+    uint64_t total = 0;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+         it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        std::error_code fc;
+        if (it->is_regular_file(fc)) {
+            uint64_t n = (uint64_t)it->file_size(fc);
+            if (!fc) total += n;
+        }
+    }
+    return total;
+}
+
+// Size of the dvdbnd archives in a packed DATA folder.
+static uint64_t archiveBytes(const fs::path& data) {
+    uint64_t total = 0;
+    for (int i = 0; i < 4; ++i)
+        for (const char* ext : {".bhd5", ".bdt"}) {
+            std::error_code ec;
+            uint64_t n = (uint64_t)fs::file_size(data / ("dvdbnd" + std::to_string(i) + ext), ec);
+            if (!ec) total += n;
+        }
+    return total;
+}
+
+// Can the installer create files in the DATA folder at all? (No: the folder is
+// read-only, on a read-only mount, or guarded by antivirus "protected folders".)
+static bool folderWritable(const fs::path& data, std::string& why) {
+    fs::path probe = data / "_mctde_write_test.tmp";
+    std::error_code ec;
+    bool ok = false;
+    {
+        std::ofstream o(probe, std::ios::binary | std::ios::trunc);
+        if (o) { o.write("ok", 2); o.close(); ok = !o.fail(); }
+    }
+    fs::remove(probe, ec);
+    if (ok) return true;
+    why = "The installer can't write to " + data.string() + ". Check that the folder isn't read-only "
+          "and that antivirus or Windows \"Controlled folder access\" isn't blocking the installer, "
+          "then click Install again.";
+    return false;
+}
+
+#ifdef _WIN32
+enum class FileUse { Free, Busy, Denied };
+
+// Whether an existing file can be replaced right now. A running program (or a DLL
+// a running game has loaded) can't: that shows up as a sharing violation when
+// asking for write access. A read-only file is made writable on the way.
+static FileUse probeFile(const fs::path& p, DWORD& code) {
+    code = 0;
+    bool clearedReadOnly = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); return FileUse::Free; }
+        code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return FileUse::Free;
+        if (code == ERROR_ACCESS_DENIED && !clearedReadOnly) {
+            DWORD a = GetFileAttributesW(p.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+                SetFileAttributesW(p.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+                clearedReadOnly = true;
+                continue;
+            }
+        }
+        const bool busy = (code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION ||
+                           code == ERROR_USER_MAPPED_FILE);
+        if (!busy) return FileUse::Denied;
+        Sleep(300);   // a virus scanner glancing at the file lets go within moments
+    }
+    return FileUse::Busy;
+}
+#endif
+
+// The programs the install replaces must not be running: Windows won't let a
+// running .exe or a loaded .dll be overwritten, which used to surface as a
+// half-finished install.
+static bool programsNotInUse(const fs::path& data, std::string& why) {
+#ifdef _WIN32
+    struct { const char* file; const char* busy; } checks[] = {
+        {"DARKSOULS.exe",      "Dark Souls is still running"},
+        {"d3d9.dll",           "Dark Souls is still running (its d3d9.dll is in use)"},
+        {"DINPUT8.dll",        "Dark Souls is still running (its DINPUT8.dll is in use)"},
+        {"mctde_input.dll",    "Dark Souls is still running (mctde_input.dll is in use)"},
+        {"d3d9_dxvk.dll",      "Dark Souls is still running (d3d9_dxvk.dll is in use)"},
+        {"mctde_launcher.exe", "The mctde launcher is still open"},
+    };
+    for (const auto& c : checks) {
+        DWORD code = 0;
+        FileUse use = probeFile(data / c.file, code);
+        if (use == FileUse::Busy) {
+            why = std::string(c.busy) + ". Close it, then click Install again.";
+            return false;
+        }
+        if (use == FileUse::Denied) {
+            why = std::string("Windows won't let the installer change ") + c.file + ": " +
+                  winErrorText(code) + ". Check that antivirus isn't blocking the installer, "
+                  "then click Install again.";
+            return false;
+        }
+    }
+#else
+    (void)data; (void)why;   // Linux lets a running program's file be replaced
+#endif
+    return true;
+}
+
+// Is there room for everything this install will write? Returns the most extra
+// space in use at any moment, following the install step by step. The unpacked
+// game takes about 1.65x the size of the archives it comes from (5.7 GB from
+// 3.5 GB), and the archives are only deleted once unpacking has succeeded; each
+// backup is a full copy of DATA as it is at that point.
+static uint64_t spaceNeeded(uint64_t archives, uint64_t dataNow, bool packed,
+                            bool backupPacked, bool backupUnpacked) {
+    const uint64_t unpackGrowth = archives * 17 / 10;
+    uint64_t used = 0, peak = 0;
+    auto grow = [&](uint64_t n) { used += n; if (used > peak) peak = used; };
+    if (packed && backupPacked) grow(dataNow);                 // DATA-Backup-Packed
+    if (packed) { grow(unpackGrowth); used -= archives; }      // loose files, then the archives go
+    if (backupUnpacked)                                        // DATA-Backup-Unpacked
+        grow(packed ? dataNow - archives + unpackGrowth : dataNow);
+    grow(kModSpaceBytes);                                      // the mod, Link, launcher, DXVK
+    return peak;
+}
+
+static bool spaceVerdict(uint64_t need, uint64_t available, bool anyBackup, std::string& why) {
+    if (available >= need) return true;
+    why = "There isn't enough free space on the disk that holds the game: this install needs about " +
+          gigabytes(need) + " free, and only " + gigabytes(available) + " is. " +
+          (anyBackup ? "Free up some space, or install without a backup, then click Install again."
+                     : "Free up some space, then click Install again.");
+    return false;
+}
+
+static bool enoughDiskSpace(const fs::path& data, bool packed, bool backupPacked,
+                            bool backupUnpacked, std::string& why) {
+    std::error_code ec;
+    const fs::space_info si = fs::space(data, ec);
+    if (ec) return true;   // can't tell (odd filesystem): let the install find out
+
+    const bool anyBackup = (packed && backupPacked) || backupUnpacked;
+    const uint64_t archives = packed ? archiveBytes(data) : 0;
+    const uint64_t dataNow = anyBackup ? treeSize(data) : 0;
+    return spaceVerdict(spaceNeeded(archives, dataNow, packed, backupPacked, backupUnpacked),
+                        (uint64_t)si.available, anyBackup, why);
+}
+
+static bool preflight(const fs::path& data, bool packed, bool backupPacked, bool backupUnpacked,
+                      std::string& why) {
+    return folderWritable(data, why) &&
+           programsNotInUse(data, why) &&
+           enoughDiskSpace(data, packed, backupPacked, backupUnpacked, why);
 }
 
 InstallResult installFlow(const std::string& dataDir,
@@ -147,19 +401,50 @@ InstallResult installFlow(const std::string& dataDir,
                           const InstallProgress& progress) {
     fs::path data(dataDir);
     fs::path exe = data / "DARKSOULS.exe";
-    if (!fs::exists(exe)) {
+    std::error_code ec;
+    if (!fs::exists(exe, ec)) {
         message = "no DARKSOULS.exe in " + dataDir + " (not a PTDE DATA folder)";
         return InstallResult::Failed;
     }
 
     fs::path sentinel = data / ".mctde-unpacked";
-    if (fs::exists(sentinel)) {
+    if (fs::exists(sentinel, ec)) {
         message = "already unpacked (sentinel present); nothing to do";
         return InstallResult::AlreadyDone;
     }
 
+    // The patched exe is built in a temp file; it is removed again on every way
+    // out that doesn't move it into place.
+    fs::path tmpExe = data / "DARKSOULS.exe.mctde-tmp";
+    struct TmpGuard {
+        fs::path p;
+        ~TmpGuard() { std::error_code e; fs::remove(p, e); }
+    } tmpGuard{tmpExe};
+
     try {
-        // 1. Unpack dvdbnd -> loose files (in place) + nested archives.
+        // 0. All four archive pairs must be there. A missing one would unpack
+        //    "successfully" into a game with holes in it, and the archives that
+        //    are left would then be deleted.
+        for (int i = 0; i < 4; ++i)
+            for (const char* ext : {".bhd5", ".bdt"}) {
+                const std::string name = "dvdbnd" + std::to_string(i) + ext;
+                if (!fs::exists(data / name, ec)) {
+                    message = name + " is missing, so the game's archives are incomplete. "
+                              "Verify the game's files in Steam (Properties > Installed Files), then try again";
+                    return InstallResult::Failed;
+                }
+            }
+
+        // 1. Work out the patched exe first. An exe this installer doesn't know
+        //    stops the install here, before a single file has been unpacked.
+        std::string pm;
+        PatchResult pr = patchExe(exe.string(), tmpExe.string(), pm);
+        if (pr != PatchResult::Patched && pr != PatchResult::AlreadyPatched) {
+            message = "DARKSOULS.exe can't be patched: " + pm;
+            return InstallResult::Failed;
+        }
+
+        // 2. Unpack dvdbnd -> loose files (in place) + nested archives.
         //    (Backups, if any, are made by the caller before we get here.)
         //    Report each file to the log, but throttle to a readable rate so a
         //    fast disk doesn't flood the UI with thousands of messages.
@@ -177,29 +462,33 @@ InstallResult installFlow(const std::string& dataDir,
                      std::to_string(st.decompressed) + " decompressed, " +
                      std::to_string(st.errors) + " errors).", 100);
 
-        // 2. Patch the exe (to a temp file, then swap over the original).
-        std::string pm;
-        fs::path tmpExe = data / "DARKSOULS.exe.mctde-tmp";
-        PatchResult pr = patchExe(exe.string(), tmpExe.string(), pm);
-        if (pr == PatchResult::Patched) {
-            fs::remove(exe);
-            fs::rename(tmpExe, exe);
-        } else if (pr == PatchResult::AlreadyPatched) {
-            if (fs::exists(tmpExe)) fs::remove(tmpExe);
-        } else {
-            if (fs::exists(tmpExe)) fs::remove(tmpExe);
-            message = "exe patch failed: " + pm;
+        // A clean copy unpacks with no errors at all. Any error means a file
+        // the game needs is missing or damaged, so stop while the archives (and
+        // the unpatched exe that reads them) are still in place.
+        if (st.errors) {
+            message = std::to_string(st.errors) + " game file(s) could not be unpacked, so the game's "
+                      "archives look damaged. Nothing was removed. Verify the game's files in Steam "
+                      "(Properties > Installed Files), then try again";
             return InstallResult::Failed;
         }
 
-        // 3. Delete the now-redundant archives.
+        // 3. Swap the patched exe in, in one step (DARKSOULS.exe is never missing).
+        if (pr == PatchResult::Patched) {
+            std::string re;
+            if (!replaceFile(tmpExe, exe, re)) {
+                message = "DARKSOULS.exe could not be replaced with the patched one: " + re +
+                          ". Is the game running?";
+                return InstallResult::Failed;
+            }
+        }
+
+        // 4. Delete the now-redundant archives.
         for (int i = 0; i < 4; ++i) {
-            std::error_code ec;
             fs::remove(data / ("dvdbnd" + std::to_string(i) + ".bhd5"), ec);
             fs::remove(data / ("dvdbnd" + std::to_string(i) + ".bdt"), ec);
         }
 
-        // 4. Sentinel so re-runs are no-ops.
+        // 5. Sentinel so re-runs are no-ops.
         std::ofstream(sentinel) << "unpacked by mctde-installer\n";
 
         message = "unpacked " + std::to_string(st.files) + " files (" +
@@ -207,7 +496,10 @@ InstallResult installFlow(const std::string& dataDir,
                   std::to_string(st.errors) + " errors); exe patched; archives removed";
         return InstallResult::Done;
     } catch (const std::exception& e) {
-        message = std::string("install failed: ") + e.what();
+        message = std::string("unpacking stopped on an error: ") + e.what();
+        return InstallResult::Failed;
+    } catch (...) {
+        message = "unpacking stopped on an unexpected error";
         return InstallResult::Failed;
     }
 }
@@ -220,20 +512,138 @@ static ProgressFn dlProgress(const InstallProgress& progress, const std::string&
     };
 }
 
+// Run one download step up to kDownloadTries times. `attempt` reports whether a
+// failure is the kind worth retrying (see downloadUrl); anything else, such as a
+// missing file or a full disk, fails at once. Each retry is announced in the log.
+// On failure `network` says which kind it was, so the message can give advice
+// that fits (check the connection vs. the file is gone).
+static bool withRetries(const InstallProgress& progress, std::string& err, bool& network,
+                        const std::function<bool(std::string& err, bool& transient)>& attempt) {
+    for (int n = 1;; ++n) {
+        bool transient = false;
+        err.clear();
+        if (attempt(err, transient)) return true;
+        network = transient;
+        if (!transient || n >= kDownloadTries) return false;
+        if (progress)
+            progress("    Download problem: " + err + ". Trying again (" + std::to_string(n + 1) +
+                     " of " + std::to_string(kDownloadTries) + ")...", -1);
+        std::this_thread::sleep_for(std::chrono::seconds(2 * n));
+    }
+}
+
+// Download a zip to `zipPath` (with retries) and make sure it really is a
+// readable zip before anything is extracted from it. With `verifySha`, it must
+// also match its published ".sha256" sidecar when there is one.
+// What to tell the player after a download that could not be completed.
+static std::string downloadAdvice(bool network) {
+    return network ? "Check the internet connection, then click Install again."
+                   : "The file may have moved: run the latest installer, or try again later.";
+}
+
+static bool fetchZip(const char* url, const fs::path& zipPath, bool verifySha,
+                     const InstallProgress& progress, std::string& err, bool& network) {
+    // The download-source line doubles as the progress stage, so the URL is
+    // logged once and the repeated percentage updates don't spam the log.
+    const std::string from = std::string("    from ") + url;
+    return withRetries(progress, err, network, [&](std::string& e, bool& transient) {
+        if (progress) progress(from, 0);
+        const bool got = verifySha
+            ? downloadVerifiedZip(url, zipPath.string(), e, dlProgress(progress, from), &transient)
+            : downloadUrl(url, zipPath.string(), e, dlProgress(progress, from), &transient);
+        if (!got) return false;
+        if (!zipLooksValid(zipPath.string(), e)) {
+            std::error_code ec;
+            fs::remove(zipPath, ec);
+            transient = true;   // a damaged download: a fresh one may be fine
+            return false;
+        }
+        return true;
+    });
+}
+
+// Extract a downloaded zip into DATA. Anything short of every file extracted is
+// a failure: `message` then says which file and why. `what` names the payload
+// ("The mod", "mctde-Link").
+static bool unzipInto(const fs::path& zip, const std::string& dataDir, const std::string& what,
+                      std::string& message) {
+    std::string err;
+    ExtractStats st = extractZip(zip.string(), dataDir, err);
+    if (!err.empty()) {
+        message = what + " could not be installed: " + err + ". Click Install to download it again.";
+        return false;
+    }
+    if (st.errors) {
+        message = what + " was only partly installed: " + st.firstError;
+        if (st.errors > 1) message += " (and " + std::to_string(st.errors - 1) + " more file(s) failed)";
+        message += ". Close the game and its launcher if they are open, then click Install again.";
+        return false;
+    }
+    if (st.files == 0) {
+        message = what + " could not be installed: its download held no files. Click Install to try again.";
+        return false;
+    }
+    return true;
+}
+
+// The last look before reporting success: the pieces a working install needs
+// are really on disk. Catches whatever slipped past the per-step checks, such as
+// antivirus quarantining a freshly written DLL.
+static bool verifyInstalled(const fs::path& data, std::string& why) {
+    struct { const char* file; const char* what; } need[] = {
+        {"DARKSOULS.exe",      "the game itself"},
+        {"d3d9.dll",           "mctde-Link"},
+        {"mctde_launcher.exe", "the mctde launcher"},
+    };
+    for (const auto& n : need) {
+        fs::path p = findNoCase(data, n.file);
+        if (p.empty() || !looksLikeProgram(p)) {
+            why = std::string(n.file) + " (" + n.what + ") is " + (p.empty() ? "missing" : "damaged") +
+                  " right after being installed. Antivirus software may have removed it: add the "
+                  "game folder as an exception, then click Install again.";
+            return false;
+        }
+    }
+    return true;
+}
+
 InstallResult fullInstall(const std::string& dataDir, const std::string& namelistPath,
                           std::string& message, const InstallProgress& progress,
                           bool backupPacked, bool backupUnpacked) {
     auto step = [&](const std::string& s, int pct) { if (progress) progress(s, pct); };
 
     fs::path data(dataDir);
-    if (!fs::exists(data / "DARKSOULS.exe")) {
-        message = "no DARKSOULS.exe in " + dataDir;
+    std::error_code ec;
+    if (!fs::exists(data / "DARKSOULS.exe", ec)) {
+        message = "There is no DARKSOULS.exe in " + dataDir + ".";
         return InstallResult::Failed;
     }
     fs::path parent = data.parent_path();
 
+    // Downloads land in these temp files; whatever is left of them is removed on
+    // every way out, so a failed install doesn't leave them in the game folder.
+    const fs::path modZip = data / "_mctde_mod.zip";
+    const fs::path linkZip = data / "_mctde_link.zip";
+    const fs::path launcherExe = data / "mctde_launcher.exe";
+    const fs::path launcherTmp = data / "mctde_launcher.exe.mctde-new";
+    struct TempFiles {
+        std::vector<fs::path> paths;
+        ~TempFiles() { for (const fs::path& p : paths) { std::error_code e; fs::remove(p, e); } }
+    } temps{{modZip, linkZip, launcherTmp, fs::path(launcherTmp.string() + ".zip.part"),
+             fs::path(launcherTmp.string() + ".zip.part.sha256"),
+             fs::path(linkZip.string() + ".sha256")}};
+
+    int warnings = 0;
+    auto warn = [&](const std::string& s) { ++warnings; step("Warning: " + s, -1); };
+
     try {
         bool packed = (detectGameState(dataDir) == GameState::Packed);
+
+        // 0. Catch what would otherwise fail halfway through: an unwritable
+        //    folder, the game or launcher still running, too little disk space.
+        step("Checking the game folder...", -1);
+        if (!preflight(data, packed, backupPacked, backupUnpacked, message))
+            return InstallResult::Failed;
 
         // 0a. Back up the still-packed copy (before unpacking), if requested.
         //     Only meaningful while the install is actually packed.
@@ -249,7 +659,7 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
             step("Unpacking the game (this takes a minute)...", -1);
             std::string um;
             if (installFlow(dataDir, namelistPath, um, progress) == InstallResult::Failed) {
-                message = "unpack failed: " + um;
+                message = "The game could not be unpacked: " + um + ".";
                 return InstallResult::Failed;
             }
         }
@@ -263,52 +673,72 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
         }
 
         std::string err;
-
-        // The download-source line doubles as the progress stage, so the URL is
-        // logged once and the repeated percentage updates don't spam the log.
+        bool network = false;   // was the last failed download a connection problem?
 
         // 2. Mod payload -> extracted into DATA. The zip is DATA-relative
         //    (loose chr/, map/, ... plus DSFix's DINPUT8.dll/DSfix.ini/dsfix/),
         //    so it must land next to DARKSOULS.exe, not the game root.
         step("Downloading the mod...", -1);
-        std::string modFrom = std::string("    from ") + kModUrl;
-        step(modFrom, 0);
-        fs::path modZip = data / "_mctde_mod.zip";
-        if (!downloadUrl(kModUrl, modZip.string(), err, dlProgress(progress, modFrom))) {
-            message = "mod download failed: " + err;
+        if (!fetchZip(kModUrl, modZip, /*verifySha=*/false, progress, err, network)) {
+            message = "The mod could not be downloaded: " + err + ". Nothing of the mod was installed. " +
+                      downloadAdvice(network);
             return InstallResult::Failed;
         }
         step("Installing the mod...", -1);
-        extractZip(modZip.string(), dataDir, err);
-        std::error_code ec; fs::remove(modZip, ec);
+        if (!unzipInto(modZip, dataDir, "The mod", message))
+            return InstallResult::Failed;
+        fs::remove(modZip, ec);
 
-        // 3. mctde-Link -> DATA.
+        // 3. mctde-Link -> DATA (checked against the release's SHA-256).
         step("Downloading mctde-Link...", -1);
-        std::string linkFrom = std::string("    from ") + kLinkUrl;
-        step(linkFrom, 0);
-        fs::path linkZip = data / "_mctde_link.zip";
-        if (!downloadUrl(kLinkUrl, linkZip.string(), err, dlProgress(progress, linkFrom))) {
-            message = "mctde-Link download failed: " + err;
+        if (!fetchZip(kLinkUrl, linkZip, /*verifySha=*/true, progress, err, network)) {
+            message = "mctde-Link could not be downloaded: " + err + ". The mod's files are in place, "
+                      "but it won't run without mctde-Link. " + downloadAdvice(network);
             return InstallResult::Failed;
         }
         step("Installing mctde-Link...", -1);
-        extractZip(linkZip.string(), dataDir, err);
+        if (!unzipInto(linkZip, dataDir, "mctde-Link", message))
+            return InstallResult::Failed;
         fs::remove(linkZip, ec);
 
         // 4. Windows launcher -> DATA, taken out of mctde-launcher-windows.zip.
         //    Installed on Linux too: it runs through Proton, and it's what
         //    mctde-Link's launcher guard reopens. Falls back to the bare
-        //    mctde_launcher.exe asset older releases carried.
+        //    mctde_launcher.exe asset older releases carried. Either way it is
+        //    downloaded next to the real one and only swapped in once it is
+        //    known to be a program, so a failed download never costs the player
+        //    a launcher that was working.
         step("Downloading the launcher...", -1);
-        std::string launcherFrom = std::string("    from ") + kLauncherZipUrl;
-        step(launcherFrom, 0);
-        const std::string launcherExe = (data / "mctde_launcher.exe").string();
-        if (!fetchFromReleaseZip(kLauncherZipUrl, "mctde_launcher.exe", launcherExe, err,
-                                 dlProgress(progress, launcherFrom))) {
-            launcherFrom = std::string("    from ") + kLauncherExeUrl;
-            step(launcherFrom, 0);
-            if (!downloadUrl(kLauncherExeUrl, launcherExe, err, dlProgress(progress, launcherFrom))) {
-                message = "launcher download failed: " + err;
+        {
+            std::string zipErr, exeErr;
+            const std::string zipFrom = std::string("    from ") + kLauncherZipUrl;
+            bool zipNetwork = false, exeNetwork = false;
+            bool got = withRetries(progress, zipErr, zipNetwork, [&](std::string& e, bool& transient) {
+                step(zipFrom, 0);
+                return fetchFromReleaseZip(kLauncherZipUrl, "mctde_launcher.exe", launcherTmp.string(), e,
+                                           dlProgress(progress, zipFrom), &transient);
+            });
+            if (!got) {
+                const std::string exeFrom = std::string("    from ") + kLauncherExeUrl;
+                got = withRetries(progress, exeErr, exeNetwork, [&](std::string& e, bool& transient) {
+                    step(exeFrom, 0);
+                    return downloadUrl(kLauncherExeUrl, launcherTmp.string(), e,
+                                       dlProgress(progress, exeFrom), &transient);
+                });
+            }
+            if (!got) {
+                message = "The launcher could not be downloaded: " + zipErr + ". " +
+                          downloadAdvice(zipNetwork || exeNetwork);
+                return InstallResult::Failed;
+            }
+            if (!looksLikeProgram(launcherTmp)) {
+                message = "The launcher download was not a valid program. Click Install to try again.";
+                return InstallResult::Failed;
+            }
+            std::string re;
+            if (!replaceFile(launcherTmp, launcherExe, re)) {
+                message = "mctde_launcher.exe could not be put in place: " + re +
+                          ". Close the mctde launcher if it is open, then click Install again.";
                 return InstallResult::Failed;
             }
         }
@@ -339,14 +769,23 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
         {
             std::string dm;
             if (deployDxvk(dataDir, dm, progress) == InstallResult::Failed)
-                step("Warning: could not deploy DXVK (" + dm + ").", -1);
+                warn("could not deploy DXVK (" + dm + ").");
         }
 
         // 5. steam_appid.txt (exactly "480", Spacewar) so the game launches under
         //    the mod's Steam setup. Written last, into the DATA folder.
         {
-            std::ofstream sa((data / "steam_appid.txt"), std::ios::binary | std::ios::trunc);
+            const fs::path appId = data / "steam_appid.txt";
+            makeWritable(appId);
+            std::ofstream sa(appId, std::ios::binary | std::ios::trunc);
             sa.write("480", 3);
+            sa.close();
+            if (sa.fail()) {
+                message = "steam_appid.txt could not be written in the game folder, and the game "
+                          "won't start under the mod without it. Check that the file isn't open in "
+                          "another program, then click Install again.";
+                return InstallResult::Failed;
+            }
         }
 
         // 6. Apply display tweaks in the user's DarkSouls.ini (windowed mode +
@@ -358,7 +797,7 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
             if (ensureDisplayConfig(dm))
                 step("Display: " + dm + ".", -1);
             else
-                step("Warning: could not apply display settings (" + dm + ").", -1);
+                warn("could not apply display settings (" + dm + ").");
 #endif
             // On Linux (native or Wine) the game runs in Steam's Proton prefix for
             // PTDE, which reads its own DarkSouls.ini: apply the same tweaks there.
@@ -374,15 +813,24 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
                 if (ensureDisplayConfigIn(lad, pm))
                     step("Display (Proton prefix " + lad + "): " + pm + ".", -1);
                 else
-                    step("Warning: could not apply display settings in " + lad + " (" + pm + ").", -1);
+                    warn("could not apply display settings in " + lad + " (" + pm + ").");
             }
         }
 
+        // 7. Only call it done if the install is really there.
+        if (!verifyInstalled(data, message))
+            return InstallResult::Failed;
+
         step("Done!", 100);
-        message = "Install complete.";
+        message = warnings == 0 ? "Install complete."
+                : "Install complete, with " + std::to_string(warnings) +
+                  (warnings == 1 ? " warning" : " warnings") + " (see the log above).";
         return InstallResult::Done;
     } catch (const std::exception& e) {
-        message = std::string("install failed: ") + e.what();
+        message = std::string("The install stopped on an unexpected error: ") + e.what() + ".";
+        return InstallResult::Failed;
+    } catch (...) {
+        message = "The install stopped on an unexpected error.";
         return InstallResult::Failed;
     }
 }
@@ -496,7 +944,8 @@ InstallResult restoreFromBackup(const std::string& backupDir,
             aside = uniqueBackupPath(parent / "DATA (replaced by restore)");
             fs::rename(data, aside, ec);
             if (ec) {
-                message = "could not move the current DATA aside (game still running?): " + ec.message();
+                message = "The current DATA folder could not be moved aside: " + ec.message() +
+                          ". Close the game, its launcher and any Explorer window open inside DATA, then try again.";
                 return InstallResult::Failed;
             }
         }
@@ -509,8 +958,13 @@ InstallResult restoreFromBackup(const std::string& backupDir,
         if (!failMsg.empty()) {
             // Roll back: discard the partial copy and put the original DATA back.
             fs::remove_all(data, ec);
-            if (haveData) fs::rename(aside, data, ec);
-            message = failMsg;
+            message = "The restore failed: " + failMsg + ".";
+            if (haveData) {
+                fs::rename(aside, data, ec);
+                message += ec ? " Your previous DATA folder could not be moved back either: it is now named \"" +
+                                aside.filename().string() + "\". Rename it back to DATA by hand."
+                              : " Your previous DATA folder was put back unchanged.";
+            }
             return InstallResult::Failed;
         }
 
@@ -521,7 +975,10 @@ InstallResult restoreFromBackup(const std::string& backupDir,
         message = "Restored " + std::to_string(done) + " files from " + backup.filename().string() + ".";
         return InstallResult::Done;
     } catch (const std::exception& e) {
-        message = std::string("restore failed: ") + e.what();
+        message = std::string("The restore stopped on an unexpected error: ") + e.what() + ".";
+        return InstallResult::Failed;
+    } catch (...) {
+        message = "The restore stopped on an unexpected error.";
         return InstallResult::Failed;
     }
 }

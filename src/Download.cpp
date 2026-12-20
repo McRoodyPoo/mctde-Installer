@@ -20,6 +20,18 @@
 
 namespace mctde {
 
+// What a non-200 answer means, in words. `transient` says whether asking again
+// could help (the server is busy or broken) or not (the file isn't there).
+static std::string httpStatusText(long status, bool& transient) {
+    transient = (status >= 500 || status == 408 || status == 429);
+    std::string s = "the server answered HTTP " + std::to_string(status);
+    if (status == 404) s += " (the file is not there)";
+    else if (status == 403) s += " (access refused)";
+    else if (status == 429) s += " (too many requests)";
+    else if (status >= 500) s += " (server trouble)";
+    return s;
+}
+
 #ifdef _WIN32
 
 static std::wstring widen(const std::string& s) {
@@ -30,14 +42,48 @@ static std::wstring widen(const std::string& s) {
     return w;
 }
 
+// "12.3 MB" for messages about how far a download got.
+static std::string megabytes(uint64_t bytes) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    return buf;
+}
+
+// A WinHTTP failure in words a player can act on. `transient` is false only for
+// the failures a retry cannot fix.
+static std::string winHttpErrorText(DWORD e, bool& transient) {
+    transient = true;
+    switch (e) {
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        return "the server could not be found (is this PC online?)";
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+        return "could not connect to the server (is this PC online?)";
+    case ERROR_WINHTTP_TIMEOUT:
+        return "the connection timed out";
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+        return "the connection was lost";
+    case ERROR_WINHTTP_SECURE_FAILURE:
+        transient = false;
+        return "a secure connection could not be made (check this PC's date and time, "
+               "and any antivirus or proxy that inspects HTTPS)";
+    default:
+        return "network error " + std::to_string(e);
+    }
+}
+
 // Core: GET a URL, follow redirects, stream the body to outPath. Reports the
 // HTTP status and whether the response was text/html (used to spot Drive's
-// confirm/quota interstitial vs the actual file).
+// confirm/quota interstitial vs the actual file). Succeeds only when the whole
+// body arrived and was written: a dropped connection, a body shorter than its
+// Content-Length, or a full disk is a failure with `err` set. `transientOut`
+// says whether a retry could help.
 static bool httpGetToFileW(const std::wstring& url, const std::string& outPath,
                            const ProgressFn& progress,
-                           long& statusOut, bool& isHtmlOut, std::string& err) {
+                           long& statusOut, bool& isHtmlOut, std::string& err,
+                           bool& transientOut) {
     statusOut = 0;
     isHtmlOut = false;
+    transientOut = false;
 
     URL_COMPONENTS uc;
     ZeroMemory(&uc, sizeof(uc));
@@ -53,77 +99,100 @@ static bool httpGetToFileW(const std::wstring& url, const std::string& outPath,
 
     HINTERNET hS = WinHttpOpen(L"mctde-installer/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hS) { err = "WinHttpOpen failed"; return false; }
+    if (!hS) { err = winHttpErrorText(GetLastError(), transientOut); return false; }
     WinHttpSetTimeouts(hS, 8000, 8000, 30000, 30000);
 
     bool ok = false;
     HINTERNET hC = WinHttpConnect(hS, host, uc.nPort, 0);
-    if (hC) {
-        HINTERNET hR = WinHttpOpenRequest(hC, L"GET", fullPath.c_str(), nullptr,
-                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                          secure ? WINHTTP_FLAG_SECURE : 0);
-        if (hR) {
-            if (WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hR, nullptr)) {
-
-                DWORD status = 0, sz = sizeof(status);
-                WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-                statusOut = status;
-
-                wchar_t ctype[256] = {0}; DWORD ctlen = sizeof(ctype);
-                if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
-                                        ctype, &ctlen, WINHTTP_NO_HEADER_INDEX))
-                    isHtmlOut = (wcsstr(ctype, L"text/html") != nullptr);
-
-                uint64_t total = 0;
-                wchar_t clen[64] = {0}; DWORD cllen = sizeof(clen);
-                if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-                                        clen, &cllen, WINHTTP_NO_HEADER_INDEX))
-                    total = _wcstoui64(clen, nullptr, 10);
-
-                // outPath is UTF-8; u8path opens it with the wide API so a
-                // non-ASCII user folder works (a plain narrow path would be
-                // read in the ANSI code page).
-                std::ofstream o(std::filesystem::u8path(outPath), std::ios::binary | std::ios::trunc);
-                if (o) {
-                    uint64_t got = 0;
-                    bool cancelled = false;
-                    DWORD avail = 0;
-                    do {
-                        if (!WinHttpQueryDataAvailable(hR, &avail)) break;
-                        if (!avail) break;
-                        std::vector<char> buf(avail);
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hR, buf.data(), avail, &read) || read == 0) break;
-                        o.write(buf.data(), read);
-                        got += read;
-                        if (progress && !progress(got, total)) { cancelled = true; break; }
-                    } while (avail > 0);
-                    o.close();
-                    ok = (status == 200) && (got > 0) && !cancelled;
-                    if (cancelled) err = "cancelled";
-                } else {
-                    err = "cannot write " + outPath;
-                }
-            } else {
-                err = "request failed";
-            }
-            WinHttpCloseHandle(hR);
-        }
-        WinHttpCloseHandle(hC);
+    HINTERNET hR = hC ? WinHttpOpenRequest(hC, L"GET", fullPath.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           secure ? WINHTTP_FLAG_SECURE : 0)
+                      : nullptr;
+    if (!hR) {
+        err = winHttpErrorText(GetLastError(), transientOut);
+    } else if (!WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+               !WinHttpReceiveResponse(hR, nullptr)) {
+        err = winHttpErrorText(GetLastError(), transientOut);
     } else {
-        err = "connect failed";
+        DWORD status = 0, sz = sizeof(status);
+        WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        statusOut = status;
+
+        wchar_t ctype[256] = {0}; DWORD ctlen = sizeof(ctype);
+        if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                ctype, &ctlen, WINHTTP_NO_HEADER_INDEX))
+            isHtmlOut = (wcsstr(ctype, L"text/html") != nullptr);
+
+        uint64_t total = 0;
+        wchar_t clen[64] = {0}; DWORD cllen = sizeof(clen);
+        if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                clen, &cllen, WINHTTP_NO_HEADER_INDEX))
+            total = _wcstoui64(clen, nullptr, 10);
+
+        if (status != 200) {
+            // An error page is not the file: leave outPath alone.
+            err = httpStatusText((long)status, transientOut);
+        } else {
+            // outPath is UTF-8; u8path opens it with the wide API so a
+            // non-ASCII user folder works (a plain narrow path would be
+            // read in the ANSI code page).
+            std::ofstream o(std::filesystem::u8path(outPath), std::ios::binary | std::ios::trunc);
+            if (!o) {
+                err = "could not write " + outPath + " (is the folder writable, or the file open in another program?)";
+            } else {
+                uint64_t got = 0;
+                bool cancelled = false, writeFailed = false;
+                DWORD netErr = 0;
+                std::vector<char> buf;
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(hR, &avail)) { netErr = GetLastError(); break; }
+                    if (!avail) break;                       // end of the body
+                    buf.resize(avail);
+                    DWORD read = 0;
+                    if (!WinHttpReadData(hR, buf.data(), avail, &read)) { netErr = GetLastError(); break; }
+                    if (read == 0) break;
+                    o.write(buf.data(), read);
+                    if (!o) { writeFailed = true; break; }
+                    got += read;
+                    if (progress && !progress(got, total)) { cancelled = true; break; }
+                }
+                o.close();
+                if (o.fail()) writeFailed = true;
+
+                if (cancelled) {
+                    err = "cancelled";
+                } else if (writeFailed) {
+                    err = "could not write " + outPath + " (is the disk full?)";
+                } else if (netErr) {
+                    err = "the download stopped after " + megabytes(got) + ": " +
+                          winHttpErrorText(netErr, transientOut);
+                    transientOut = true;
+                } else if (total && got != total) {
+                    err = "the download was cut short (" + megabytes(got) + " of " + megabytes(total) + ")";
+                    transientOut = true;
+                } else if (got == 0) {
+                    err = "the server sent an empty file";
+                    transientOut = true;
+                } else {
+                    ok = true;
+                }
+            }
+        }
     }
+    if (hR) WinHttpCloseHandle(hR);
+    if (hC) WinHttpCloseHandle(hC);
     WinHttpCloseHandle(hS);
     return ok;
 }
 
 static bool httpGetToFile(const std::string& url, const std::string& outPath,
                           const ProgressFn& progress,
-                          long& statusOut, bool& isHtmlOut, std::string& err) {
-    return httpGetToFileW(widen(url), outPath, progress, statusOut, isHtmlOut, err);
+                          long& statusOut, bool& isHtmlOut, std::string& err,
+                          bool& transientOut) {
+    return httpGetToFileW(widen(url), outPath, progress, statusOut, isHtmlOut, err, transientOut);
 }
 
 #else  // ---- native Linux: libcurl ----
@@ -168,11 +237,13 @@ static int curlProgress(void* user, curl_off_t dltotal, curl_off_t dlnow, curl_o
 
 static bool httpGetToFile(const std::string& url, const std::string& outPath,
                           const ProgressFn& progress,
-                          long& statusOut, bool& isHtmlOut, std::string& err) {
+                          long& statusOut, bool& isHtmlOut, std::string& err,
+                          bool& transientOut) {
     static std::once_flag init;
     std::call_once(init, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
     statusOut = 0;
     isHtmlOut = false;
+    transientOut = false;
 
     CurlSink sink;
     sink.f = std::fopen(outPath.c_str(), "wb");
@@ -204,21 +275,42 @@ static bool httpGetToFile(const std::string& url, const std::string& outPath,
     curl_off_t got = 0;
     curl_easy_getinfo(c, CURLINFO_SIZE_DOWNLOAD_T, &got);
     curl_easy_cleanup(c);
-    std::fclose(sink.f);
+    const bool closeFailed = (std::fclose(sink.f) != 0);   // a full disk can surface here
 
     statusOut = status;
     if (sink.cancelled) { err = "cancelled"; return false; }
-    if (rc != CURLE_OK) { err = curl_easy_strerror(rc); return false; }
-    if (status != 200) { err = "HTTP " + std::to_string(status); return false; }
-    return got > 0;
+    if (rc == CURLE_WRITE_ERROR || (rc == CURLE_OK && closeFailed)) {
+        err = "could not write " + outPath + " (is the disk full?)";
+        return false;
+    }
+    // Everything else libcurl reports (no route, timeout, a transfer cut short of
+    // its Content-Length, ...) is network trouble a retry may get past; a TLS
+    // certificate problem is not.
+    if (rc != CURLE_OK) {
+        err = curl_easy_strerror(rc);
+        transientOut = (rc != CURLE_PEER_FAILED_VERIFICATION && rc != CURLE_SSL_CACERT_BADFILE);
+        return false;
+    }
+    if (status != 200) { err = httpStatusText(status, transientOut); return false; }
+    if (got <= 0) { err = "the server sent an empty file"; transientOut = true; return false; }
+    return true;
 }
 
 #endif
 
 bool downloadUrl(const std::string& url, const std::string& outPath,
-                 std::string& err, const ProgressFn& progress) {
-    long status = 0; bool html = false;
-    return httpGetToFile(url, outPath, progress, status, html, err);
+                 std::string& err, const ProgressFn& progress, bool* transient) {
+    long status = 0; bool html = false, retryable = false;
+    err.clear();
+    bool ok = httpGetToFile(url, outPath, progress, status, html, err, retryable);
+    if (!ok) {
+        if (err.empty()) err = "the download failed";
+        // Never leave a partial file behind to be mistaken for the real one.
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::u8path(outPath), ec);
+    }
+    if (transient) *transient = !ok && retryable;
+    return ok;
 }
 
 // Pull the value of an HTML hidden-input by name from the Drive confirm form.
@@ -238,10 +330,10 @@ bool downloadGoogleDrive(const std::string& fileId, const std::string& outPath,
                          std::string& err, const ProgressFn& progress) {
     const std::string base = "https://drive.usercontent.google.com/download?id=" + fileId +
                              "&export=download";
-    long status = 0; bool html = false;
+    long status = 0; bool html = false, transient = false;
 
     // First try with confirm=t, which serves most large files directly.
-    if (!httpGetToFile(base + "&confirm=t", outPath, progress, status, html, err)) {
+    if (!httpGetToFile(base + "&confirm=t", outPath, progress, status, html, err, transient)) {
         if (err == "cancelled") return false;  // test-mode early cancel
         // fall through to parse-the-form path below if we at least got a page
     }
@@ -261,7 +353,7 @@ bool downloadGoogleDrive(const std::string& fileId, const std::string& outPath,
     if (!confirm.empty()) url2 += "&confirm=" + confirm;
     if (!uuid.empty())    url2 += "&uuid=" + uuid;
 
-    if (!httpGetToFile(url2, outPath, progress, status, html, err)) return false;
+    if (!httpGetToFile(url2, outPath, progress, status, html, err, transient)) return false;
     if (html) { err = "Google Drive still returned a page (quota?)"; return false; }
     return status == 200;
 }

@@ -73,11 +73,12 @@ std::string manifestValue(const std::string& text, const std::string& key) {
 }
 
 bool downloadVerifiedZip(const std::string& zipUrl, const std::string& zipPath,
-                         std::string& err, const ProgressFn& progress) {
+                         std::string& err, const ProgressFn& progress, bool* transient) {
     std::error_code ec;
     auto cleanup = [&] { fs::remove(fs::u8path(zipPath), ec); };
+    if (transient) *transient = false;
 
-    if (!downloadUrl(zipUrl, zipPath, err, progress)) { cleanup(); return false; }
+    if (!downloadUrl(zipUrl, zipPath, err, progress, transient)) { cleanup(); return false; }
 
     // Integrity: when a .sha256 sidecar is published, the zip must match it.
     // (Without one we still have HTTPS plus the zip's own per-file CRCs.)
@@ -93,7 +94,8 @@ bool downloadVerifiedZip(const std::string& zipUrl, const std::string& zipPath,
         readFile(fs::u8path(zipPath), bytes);
         std::string got = sha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         if (want.size() == 64 && got != want) {
-            err = "download failed its SHA-256 check";
+            err = "the download failed its integrity (SHA-256) check";
+            if (transient) *transient = true;   // a fresh download may well be intact
             fs::remove(fs::u8path(sidecarPath), ec);
             cleanup();
             return false;
@@ -105,9 +107,9 @@ bool downloadVerifiedZip(const std::string& zipUrl, const std::string& zipPath,
 
 bool fetchFromReleaseZip(const std::string& zipUrl, const std::string& member,
                          const std::string& outPath, std::string& err,
-                         const ProgressFn& progress) {
+                         const ProgressFn& progress, bool* transient) {
     const std::string zipPath = outPath + ".zip.part";
-    if (!downloadVerifiedZip(zipUrl, zipPath, err, progress)) return false;
+    if (!downloadVerifiedZip(zipUrl, zipPath, err, progress, transient)) return false;
     bool ok = extractZipEntry(zipPath, member, outPath, err);
     std::error_code ec;
     fs::remove(fs::u8path(zipPath), ec);

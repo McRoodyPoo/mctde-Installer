@@ -26,14 +26,16 @@ std::string manifestValue(const std::string& text, const std::string& key);
 
 // Download the zip at `zipUrl` to `zipPath` and check it against its
 // "<zipUrl>.sha256" sidecar when one is published (a mismatch is fatal, and
-// removes the download).
+// removes the download). `transient`, if given, is set to whether trying again
+// could help (see downloadUrl; a failed integrity check counts as transient).
 bool downloadVerifiedZip(const std::string& zipUrl, const std::string& zipPath,
-                         std::string& err, const ProgressFn& progress = {});
+                         std::string& err, const ProgressFn& progress = {},
+                         bool* transient = nullptr);
 
 // downloadVerifiedZip, then extract the entry named `member` (found anywhere in
 // the zip) to `outPath`. The zip is deleted after.
 bool fetchFromReleaseZip(const std::string& zipUrl, const std::string& member,
                          const std::string& outPath, std::string& err,
-                         const ProgressFn& progress = {});
+                         const ProgressFn& progress = {}, bool* transient = nullptr);
 
 } // namespace mctde
