@@ -246,6 +246,21 @@ To cut a release:
    0.4.0, and only then set `mctde-installer=` and `mctde-installer-linux=` in
    mctde-Link's `latest.txt`.
 
+**When a new mctde comes out.** The installer downloads mctde from the project's
+R2 bucket, the same file mctde-Launcher's Update button installs. The link and
+the version it holds are written down in both repos and must match:
+
+| Repo | Where |
+|---|---|
+| mctde-Installer | `MCTDE_MOD_URL` and `MCTDE_MOD_VERSION`, top of `src/Installer.cpp` |
+| mctde-Launcher | `MCTDE_MOD_HOST` + `MCTDE_MOD_PATH` and `MCTDE_VERSION`, top of `mctde_launcher.cpp` |
+
+Most recent link: `https://pub-a585848bebaf4be2a03b1c1051f1ba79.r2.dev/mctde-0.88.zip` (mctde 0.88).
+Upload the new zip, change the link and version in both, release both, and only
+then bump `mctde=` in mctde-Link's `latest.txt`: that line is what makes
+launchers offer the update. Both programs write the installed version to
+`mctde-version.txt` next to the game exe.
+
 ## Usage
 
 The GUI is the normal way in. The CLI exposes each step:

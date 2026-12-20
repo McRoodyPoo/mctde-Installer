@@ -36,8 +36,23 @@ namespace mctde {
 // launcher track the latest GitHub release. The MCTDE_*_URL macros exist so a
 // test build can be pointed at a local server (cl /DMCTDE_MOD_URL=...) to
 // rehearse failed and damaged downloads; release builds never define them.
+//
+//   *** SHARED WITH mctde-Launcher -- KEEP THE TWO IN STEP ***
+//   Most recent mctde download (the project's R2 bucket):
+//       https://pub-a585848bebaf4be2a03b1c1051f1ba79.r2.dev/mctde-0.88.zip      (mctde 0.88)
+//   mctde-Launcher's Update button downloads the same file: MCTDE_MOD_HOST + MCTDE_MOD_PATH and
+//   MCTDE_VERSION at the top of its mctde_launcher.cpp. When a new mctde is uploaded to the
+//   bucket, change the link and the version in BOTH repos, release both, and only then bump
+//   mctde= in mctde-Link's latest.txt (that line is what makes launchers offer the update).
+//
+// MCTDE_MOD_VERSION is the version the zip at MCTDE_MOD_URL holds. After installing the mod the
+// installer writes it to mctde-version.txt beside the game exe; the launcher reads that file to
+// tell which mctde is installed (and writes it itself after an update).
 #ifndef MCTDE_MOD_URL
 #define MCTDE_MOD_URL "https://pub-a585848bebaf4be2a03b1c1051f1ba79.r2.dev/mctde-0.88.zip"
+#endif
+#ifndef MCTDE_MOD_VERSION
+#define MCTDE_MOD_VERSION "0.88"
 #endif
 #ifndef MCTDE_LINK_URL
 #define MCTDE_LINK_URL "https://github.com/McRoodyPoo/mctde-Link/releases/latest/download/mctde-Link.zip"
@@ -688,6 +703,13 @@ InstallResult fullInstall(const std::string& dataDir, const std::string& namelis
         if (!unzipInto(modZip, dataDir, "The mod", message))
             return InstallResult::Failed;
         fs::remove(modZip, ec);
+        // Record which mctde this is, for the launcher's version line and Update button. Not
+        // fatal: without the file the launcher takes the install for 0.88.
+        {
+            std::ofstream marker(data / "mctde-version.txt", std::ios::trunc);
+            marker << MCTDE_MOD_VERSION << "\n";
+            if (!marker.good()) warn("could not write mctde-version.txt (the launcher may show mctde as out of date)");
+        }
 
         // 3. mctde-Link -> DATA (checked against the release's SHA-256).
         step("Downloading mctde-Link...", -1);
