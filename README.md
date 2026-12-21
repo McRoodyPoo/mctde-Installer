@@ -238,6 +238,8 @@ for the OS it runs on.
 To cut a release:
 
 1. Bump `kInstallerVersion` in `src/Update.cpp`.
+   Add the version's notes at the top of `CHANGELOG.md`: the mctde launcher's
+   Changelog window reads it from `main` for its mctde-Installer tab.
 2. Build both: `build_gui.bat` on Windows (`build/mctde-Installer.exe`) and
    `./make_appimage.sh` (`build/linux/mctde-Installer-x86_64.AppImage`).
 3. `tools/package_release.sh X.Y.Z` writes everything to `dist/vX.Y.Z/` and
