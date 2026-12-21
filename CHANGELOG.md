@@ -1,5 +1,14 @@
 # mctde-Installer Changelog
 
+## v0.5.2
+
+- A failed install or restore now shows an error pop-up that says what went wrong.
+- Downloads that fail or are cut off are retried, and never count as installed.
+- A damaged mod or mctde-Link download stops the install instead of finishing quietly.
+- Before starting: checks free disk space and that the game and launcher are closed.
+- A damaged or incomplete game copy is refused, with its files left as they were.
+- A failed launcher download no longer removes the launcher you already had.
+
 ## v0.5.1
 
 - Linux: Steam's own Play button for PTDE now opens the native mctde launcher. Before, Play started the game through Proton, which reopened the Windows launcher.
